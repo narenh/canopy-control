@@ -171,6 +171,29 @@ SECRET_WORDS = ("token", "key", "secret")  # never log a loungeStatus field whos
 NOISY_FIELDS = {"capabilities", "experiments", "deviceInfo"}  # long and not identifying (deviceInfo: below)
 
 
+# Event types pyytlounge (or we) act on; c and S never reach _process_event. Any other type that
+# mentions the screen, disconnecting, pairing or an error is logged in full (see _note_event).
+HANDLED_EVENTS = {"onStateChange", "nowPlaying", "onVolumeChanged", "onAutoplayModeChanged", "onAdStateChange",
+                  "adPlaying", "onSubtitlesTrackChanged", "autoplayUpNext", "onPlaybackSpeedChanged",
+                  "loungeStatus", "loungeScreenDisconnected", "noop"}
+NOTABLE_WORDS = ("screen", "disconnect", "pair", "error")
+
+
+def redact(value):
+    """A payload with the values of token- or key-like fields replaced, for logging it in full."""
+    if isinstance(value, dict):
+        return {k: "<redacted>" if any(w in str(k).lower() for w in SECRET_WORDS) else redact(v)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, str) and value[:1] in "{[":
+        try:  # Lounge payloads nest JSON in strings
+            return json.dumps(redact(json.loads(value)))
+        except ValueError:
+            pass
+    return value
+
+
 def token_fp(token: str | None) -> str:
     """A short fingerprint of a lounge token, to see in the log when it changes without logging it."""
     return hashlib.sha256(token.encode()).hexdigest()[:8] if token else "none"
@@ -238,6 +261,11 @@ class Device(EventListener):
         self._session_remotes: list[str] = []  # the other devices in it: "name (type)"
         self._presence_logged: object = None  # last state logged since the connect; None: not yet
         self._devices_logged: str | None = None  # last device-list line logged (see _log_devices)
+        # for logging why a session ended (see _session_end_reason); reset at each connect
+        self._last_event: tuple[str, float] | None = None  # last event type other than noop, and when
+        self._disconnect_payload: object = None  # the session's loungeScreenDisconnected, if any
+        self._silent_for: float | None = None  # _subscribe gave up after this long with nothing
+        self._connect_failure: str | None = None  # last failed connect logged; None after a success
         self._watch_presence()
         if LOG_LOUNGE_EVENTS:
             self._log_raw_events()
@@ -503,6 +531,7 @@ class Device(EventListener):
             return
 
         async def watched(event_type, args):
+            self._note_event(event_type, args)
             if event_type == "loungeStatus":
                 try:
                     self._note_lounge_status(args[0] if args else {})
@@ -511,6 +540,50 @@ class Device(EventListener):
             return await dispatch(event_type, args)
 
         self.api._process_event = watched
+
+    def _note_event(self, event_type: str, args):
+        """For diagnosing deaf TVs: log loungeScreenDisconnected in full, and any event type we don't
+        handle that mentions the screen, disconnecting, pairing or an error; remember the last event
+        for the session-end line. Never raises."""
+        try:
+            if event_type == "noop":
+                return
+            self._last_event = (event_type, time.monotonic())
+            if event_type == "loungeScreenDisconnected":
+                self._disconnect_payload = args[0] if args else None
+                log.info("%s: loungeScreenDisconnected %s", self.display_name,
+                         json.dumps(redact(args), default=str))
+            elif event_type not in HANDLED_EVENTS:
+                payload = json.dumps(redact(args), default=str)
+                if any(w in f"{event_type} {payload}".lower() for w in NOTABLE_WORDS):
+                    log.info("%s: unhandled lounge event %s %s", self.display_name, event_type, payload)
+        except Exception as ex:
+            log.warning("%s: couldn't note lounge event %s: %s", self.display_name, event_type, ex)
+
+    def _session_end_reason(self) -> str:
+        """What we know about why the session just ended. Never raises."""
+        try:
+            api, why = self.api, []
+            if self._silent_for is not None:
+                why.append(f"nothing from the TV for {self._silent_for:.0f}s")
+            result = getattr(api, "session_result", None)
+            if result:
+                why.append(f"subscribe HTTP {result[0]} {result[1]}")
+            if self._disconnect_payload is not None:
+                why.append("loungeScreenDisconnected " + json.dumps(redact(self._disconnect_payload), default=str))
+            if getattr(api, "token_rejected", False):
+                why.append("lounge token dropped")
+            why.append("still connected" if api.connected() else "sid cleared")
+            if self._last_event:
+                why.append(f"last event {self._last_event[0]} {time.monotonic() - self._last_event[1]:.0f}s before")
+            return "; ".join(why)
+        except Exception as ex:
+            return f"unknown ({ex})"
+
+    def _reset_session_notes(self):
+        self._last_event = self._disconnect_payload = self._silent_for = None
+        if hasattr(self.api, "session_result"):
+            self.api.session_result, self.api.token_rejected = None, False
 
     def _note_lounge_status(self, status: dict):
         """Whether the TV's YouTube app is in the session: loungeStatus lists the session's devices
@@ -708,8 +781,10 @@ class Device(EventListener):
                     save_devices()
                 was_connected = self.api.connected()
                 self._tv_in_session, self._presence_logged = None, None  # its loungeStatus is in the connect
+                self._reset_session_notes()
                 if await self.api.connect():
                     up = True
+                    self._connect_failure = None
                     self._dropped, self._connected_at = None, time.monotonic()
                     if not was_connected:
                         self._fresh = True
@@ -721,15 +796,18 @@ class Device(EventListener):
                     self._changed()
                     await self.api.get_now_playing()
                     await self._subscribe()  # blocks until the session drops
-                    log.info("session ended: %s", self.display_name)
+                    log.info("session ended: %s (%s)", self.display_name, self._session_end_reason())
                     # Routine every ~5 min, and a video that keeps playing reports nothing after the
                     # reconnect: only a failed reconnect counts as stopping (below). Our own
                     # _resubscribe() cancels this task instead, so it never gets here.
                     self._dropped = "session ended"
+                else:
+                    self._log_connect_failed()
             except asyncio.CancelledError:
                 raise
             except Exception as ex:
-                log.warning("%s session error: %s", self.display_name, ex)
+                log.warning("%s session error: %s: %s (%s)", self.display_name, type(ex).__name__, ex,
+                            self._session_end_reason() if up else "while connecting")
                 if up:
                     self._dropped = "session error"
             if not up and self._dropped:  # the session dropped and reconnecting failed
@@ -742,6 +820,14 @@ class Device(EventListener):
             # (TV off, app closed), so a session that keeps failing doesn't spin.
             if not up or time.monotonic() - started < RECONNECT_S:
                 await asyncio.sleep(RECONNECT_S)
+
+    def _log_connect_failed(self):
+        """connect() returned False (pyytlounge logs any status other than 401 itself). Logged once
+        until the reason changes or a connect succeeds: a TV that's off fails every RECONNECT_S."""
+        why = "lounge token rejected (401)" if getattr(self.api, "token_rejected", False) else "not connected"
+        if why != self._connect_failure:
+            self._connect_failure = why
+            log.info("%s: connect failed: %s (logged again only if that changes)", self.display_name, why)
 
     def _log_refreshed(self, before: str | None):
         """After refresh_auth(): the new token's fingerprint, and whether YouTube moved the screen id."""
@@ -776,8 +862,9 @@ class Device(EventListener):
                 await asyncio.wait({sub}, timeout=EVENT_SILENCE_S / 4)
                 last = getattr(self.api, "last_event_at", None)
                 if not sub.done() and last is not None and time.monotonic() - last > EVENT_SILENCE_S:
+                    self._silent_for = time.monotonic() - last
                     log.warning("%s: nothing from the TV for %ds; starting a fresh session",
-                                self.display_name, time.monotonic() - last)
+                                self.display_name, self._silent_for)
                     return
             sub.result()  # its exception, if it raised
         finally:

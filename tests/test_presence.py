@@ -26,7 +26,7 @@ def check(name, cond, info=""):
 class Capture(logging.Handler):
     def __init__(self):
         super().__init__()
-        self.lines, self.devices = [], []
+        self.lines, self.devices, self.other = [], [], []
 
     def emit(self, record):
         msg = record.getMessage()
@@ -34,6 +34,8 @@ class Capture(logging.Handler):
             self.lines.append(msg)
         elif "session devices:" in msg:
             self.devices.append(msg)
+        else:
+            self.other.append(msg)
 
 
 cap = Capture()
@@ -153,6 +155,35 @@ async def run():
     d2._note_lounge_status({"devices": json.dumps([TV, dict(ISB, id=isb)])})
     check("device list: deduped per TV", len(cap.devices) == 6 and cap.devices[-1].startswith("Other TV:"),
           cap.devices)
+
+    # Why a session ended, and unhandled events that mention the screen, logged in full.
+    d = main.Device("owner-1", "Bedroom TV")
+    cap.other.clear()
+    await session(d, [status(US, TV)], [["loungeScreenConnected", {"screenId": "abc", "loungeToken": "tok"}],
+                                        ["somethingElse", {"x": 1}],
+                                        ["loungeScreenDisconnected", {"reason": "disconnectedByUser"}]])
+    unhandled = [l for l in cap.other if "unhandled lounge event" in l]
+    check("unhandled screen event logged in full, token redacted", unhandled == [
+        'Bedroom TV: unhandled lounge event loungeScreenConnected [{"screenId": "abc", "loungeToken": "<redacted>"}]'],
+        cap.other)
+    check("disconnect payload logged", 'Bedroom TV: loungeScreenDisconnected [{"reason": "disconnectedByUser"}]'
+          in cap.other, cap.other)
+    ended = [l for l in cap.other if l.startswith("session ended:")]
+    check("session end has its reason", len(ended) == 1 and 'loungeScreenDisconnected {"reason": '
+          '"disconnectedByUser"}' in ended[0] and "lounge token dropped" in ended[0] and "sid cleared" in ended[0]
+          and "last event loungeScreenDisconnected" in ended[0], ended)
+    check("redact: nested JSON strings", main.redact({"a": json.dumps({"refreshToken": "x"})}) ==
+          {"a": '{"refreshToken": "<redacted>"}'})
+
+    # A connect that keeps failing is logged once, then again only when the reason changes.
+    d = main.Device("owner-1", "Off TV")
+    cap.other.clear()
+    for rejected in (False, False, True, True):
+        d.api.token_rejected = rejected
+        d._log_connect_failed()
+    check("connect failures: once per reason", [l for l in cap.other if "connect failed" in l] == [
+        "Off TV: connect failed: not connected (logged again only if that changes)",
+        "Off TV: connect failed: lounge token rejected (401) (logged again only if that changes)"], cap.other)
 
 
 asyncio.run(run())
