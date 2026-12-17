@@ -142,8 +142,22 @@ AUTOPLAY_PAUSE_WINDOW_S = 15  # it's paused when it first plays within this long
 PLAY_IDLE_S = 30 * 60  # Playing again after this long without counts as starting to play
 LIVE_ACTIVITY_END_GRACE_S = 60  # a TV that stopped playing has this long to play again before its activities end
 RECONNECT_QUIET_S = 15  # a nowPlaying with no video this soon after connecting answers our getNowPlaying: not a stop
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"  # asctime: "2026-12-17 19:03:09,120", UTC
+
+
+def setup_logging():
+    """UTC timestamps on every line, ours and uvicorn's, in the same form as iSponsorBlockTV's so
+    the two services' logs line up. uvicorn has already set up its own loggers (they don't
+    propagate to the root) by the time it imports this module: give their handlers our format."""
+    logging.Formatter.converter = time.gmtime
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        for handler in logging.getLogger(name).handlers:
+            handler.setFormatter(logging.Formatter(LOG_FORMAT))
+
+
 log = logging.getLogger("yt-speed")
-logging.basicConfig(level=logging.INFO)
+setup_logging()
 ISBTV = isbtv.from_env(os.environ)  # None: skip sponsors is off
 canopy = canopy_account.CanopyAccount(CANOPY_ACCOUNT_URL, CANOPY_ACCOUNT_KEY) if CANOPY_ACCOUNT_KEY else None
 titles = oembed.Titles()  # the current video's title and channel, fetched in the background
