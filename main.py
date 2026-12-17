@@ -92,7 +92,7 @@ CANOPY_APNS_URL (default https://apns.canopysf.com), CANOPY_CONTROL_BUNDLE_ID (d
 com.canopysf.CanopyControl), AUTOPLAY_GUARD (default on; 0/false/no/off: off); for skip
 sponsors, ISPONSORBLOCKTV_CONFIG, SKIP_HIDDEN_PERSON_IDS and the iSponsorBlockTV settings in isbtv.py.
 """
-import asyncio, json, logging, os, tempfile, time
+import asyncio, hashlib, json, logging, os, tempfile, time, uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -164,6 +164,65 @@ titles = oembed.Titles()  # the current video's title and channel, fetched in th
 shorts_check = shorts.Shorts()  # whether a video is a Short (see Device._reset_for_short)
 
 
+# iSponsorBlockTV's remote id on a TV, as its patched connect() in docker-compose.yml makes it: lets
+# the device-list log line say which remote is which.
+ISBTV_REMOTE_ID_NS = uuid.UUID("c9d837e6-a56b-4605-ba6f-bc39a6d9e93c")
+SECRET_WORDS = ("token", "key", "secret")  # never log a loungeStatus field whose name has one of these
+NOISY_FIELDS = {"capabilities", "experiments", "deviceInfo"}  # long and not identifying (deviceInfo: below)
+
+
+def token_fp(token: str | None) -> str:
+    """A short fingerprint of a lounge token, to see in the log when it changes without logging it."""
+    return hashlib.sha256(token.encode()).hexdigest()[:8] if token else "none"
+
+
+def utc(ts: float | None) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts)) if ts else "unknown"
+
+
+def describe_lounge_devices(devices: list, ours: str | None = None, isbtv_id: str | None = None) -> str:
+    """One line for the devices in a loungeStatus: each one's type, name and the other short string
+    fields it carries (ids and the like), sorted so the same set always reads the same. Ids are cut
+    to 8 characters except the TV's own (LOUNGE_SCREEN). deviceInfo's fields are added as info.*.
+    Fields named like tokens or keys are left out. `ours` / `isbtv_id`: remote ids to mark."""
+    def fields(d: dict, prefix: str, full_ids: bool) -> list[str]:
+        out = []
+        for k in sorted(d):
+            v = d[k]
+            if k in ("type", "name") and not prefix or k in NOISY_FIELDS:
+                continue
+            if any(w in k.lower() for w in SECRET_WORDS) or not isinstance(v, (str, int, float, bool)):
+                continue
+            v = str(v)
+            if not full_ids and (k == "id" or k.endswith(("Id", "ID"))):
+                v = v[:8]
+            elif len(v) > 40:
+                v = v[:40] + "…"
+            out.append(f"{prefix}{k}={v}")
+        return out
+
+    parts = []
+    for d in devices:
+        if not isinstance(d, dict):
+            continue
+        screen = d.get("type") == "LOUNGE_SCREEN"
+        bits = [str(d.get("type") or "?"), json.dumps(str(d.get("name") or "?"))]
+        if ours and d.get("id") == ours:
+            bits.append("(us)")
+        elif isbtv_id and d.get("id") == isbtv_id:
+            bits.append("(isbtv)")
+        bits += fields(d, "", screen)
+        info = d.get("deviceInfo")
+        try:
+            info = json.loads(info) if isinstance(info, str) else info
+        except ValueError:
+            info = None
+        if isinstance(info, dict):
+            bits += fields(info, "info.", screen)
+        parts.append(" ".join(bits))
+    return " | ".join(sorted(parts)) or "none"
+
+
 class Device(EventListener):
     """One paired TV: its Lounge session, reconnect loop, and last-known playback state."""
 
@@ -178,6 +237,7 @@ class Device(EventListener):
         self._tv_in_session: bool | None = None  # None: no loungeStatus since the last connect
         self._session_remotes: list[str] = []  # the other devices in it: "name (type)"
         self._presence_logged: object = None  # last state logged since the connect; None: not yet
+        self._devices_logged: str | None = None  # last device-list line logged (see _log_devices)
         self._watch_presence()
         if LOG_LOUNGE_EVENTS:
             self._log_raw_events()
@@ -459,12 +519,28 @@ class Device(EventListener):
         devices = status.get("devices") or "[]"
         if isinstance(devices, str):
             devices = json.loads(devices)
+        self._log_devices(devices)
         present = any(d.get("type") == "LOUNGE_SCREEN" for d in devices)
         self._tv_in_session = present
         self._session_remotes = [f"{d.get('name') or '?'} ({d.get('type') or '?'})"
                                  for d in devices if d.get("type") != "LOUNGE_SCREEN"]
         if self._presence_logged is not None and self._presence_logged != present:
             self._log_presence()
+
+    def _log_devices(self, devices: list):
+        """Log who's in the session, ids and all, when that differs from the last line logged for
+        this TV (sessions cycle every few minutes with the same devices). For seeing when and how
+        the TV's ids move (a re-paired TV gets a new screen id). Never raises."""
+        try:
+            sid = self.api.auth.screen_id
+            isbtv_id = str(uuid.uuid5(ISBTV_REMOTE_ID_NS, "isponsorblocktv:" + sid)) if sid else None
+            line = describe_lounge_devices(devices, getattr(self.api, "remote_id", None), isbtv_id)
+        except Exception as ex:
+            log.warning("%s: couldn't describe the session's devices: %s", self.display_name, ex)
+            return
+        if line != self._devices_logged:
+            self._devices_logged = line
+            log.info("%s: session devices: %s", self.display_name, line)
 
     def _log_presence(self):
         state = self._tv_in_session
@@ -626,7 +702,9 @@ class Device(EventListener):
             started = time.monotonic()
             try:
                 if not self.api.linked():
+                    before = getattr(self.api.auth, "screen_id", None)
                     await self.api.refresh_auth()
+                    self._log_refreshed(before)
                     save_devices()
                 was_connected = self.api.connected()
                 self._tv_in_session, self._presence_logged = None, None  # its loungeStatus is in the connect
@@ -638,7 +716,7 @@ class Device(EventListener):
                     if self.api.screen_name and self.name != self.api.screen_name:
                         self.name = self.api.screen_name
                         save_devices()
-                    log.info("connected to %s (TV %s)", self.display_name, self.id[:8])
+                    self._log_connected()
                     self._log_presence()
                     self._changed()
                     await self.api.get_now_playing()
@@ -664,6 +742,29 @@ class Device(EventListener):
             # (TV off, app closed), so a session that keeps failing doesn't spin.
             if not up or time.monotonic() - started < RECONNECT_S:
                 await asyncio.sleep(RECONNECT_S)
+
+    def _log_refreshed(self, before: str | None):
+        """After refresh_auth(): the new token's fingerprint, and whether YouTube moved the screen id."""
+        try:
+            auth = self.api.auth
+            after = auth.screen_id
+            log.info("%s: lounge token refreshed (token %s), screen id %s", self.display_name,
+                     token_fp(auth.lounge_id_token),
+                     f"{before} -> {after}" if before != after else f"{after} (unchanged)")
+        except Exception as ex:
+            log.warning("%s: couldn't log the token refresh: %s", self.display_name, ex)
+
+    def _log_connected(self):
+        """The ids and token a session connected with: the screen id in full, our remote id, the
+        lounge token's fingerprint, when we last refreshed it and its expiry (if known)."""
+        try:
+            auth, refreshed = self.api.auth, getattr(self.api, "token_refreshed_at", None)
+            log.info("connected to %s (TV %s): screen id %s, our remote id %s, lounge token %s "
+                     "last refreshed %s, expiry %s", self.display_name, self.id[:8], auth.screen_id,
+                     str(getattr(self.api, "remote_id", "?"))[:8], token_fp(auth.lounge_id_token),
+                     f"{utc(refreshed)} UTC" if refreshed else "not since start", auth.expiry or "unknown")
+        except Exception as ex:
+            log.info("connected to %s (couldn't log its ids: %s)", self.display_name, ex)
 
     async def _subscribe(self):
         """api.subscribe(), but give up on it once the TV has sent nothing for EVENT_SILENCE_S: a

@@ -26,12 +26,14 @@ def check(name, cond, info=""):
 class Capture(logging.Handler):
     def __init__(self):
         super().__init__()
-        self.lines = []
+        self.lines, self.devices = [], []
 
     def emit(self, record):
         msg = record.getMessage()
         if "YouTube app" in msg:
             self.lines.append(msg)
+        elif "session devices:" in msg:
+            self.devices.append(msg)
 
 
 cap = Capture()
@@ -114,6 +116,43 @@ async def run():
     check("a list instead of a JSON string works", d._tv_in_session is False and d._session_remotes ==
           ["Canopy Control (REMOTE_CONTROL)"], d._session_remotes)
     check("nothing logged before a connect", cap.lines == [], cap.lines)
+
+    # The device list: logged with ids, only when it differs from the last one for that TV.
+    tv = dict(TV, id="tv-device-id-full", deviceInfo=json.dumps({"brand": "Apple", "model": "AppleTV14,1",
+                                                                  "clientName": "tvhtml5"}),
+              capabilities="que,dsdtr,atp", loungeToken="secret-value")
+    line = main.describe_lounge_devices([US, tv, ISB], ours="remote-id-1")
+    check("describe: one entry per device, sorted, ids cut but the TV's", line ==
+          'LOUNGE_SCREEN "Bedroom TV" app=lb-v4 id=tv-device-id-full info.brand=Apple info.clientName=tvhtml5 '
+          'info.model=AppleTV14,1 | REMOTE_CONTROL "Canopy Control" (us) app=web id=remote-i | '
+          'REMOTE_CONTROL "iSponsorBlockTV" app=web id=remote-i', line)
+    check("describe: no tokens or keys", "secret" not in line and "que," not in line, line)
+    check("describe: order doesn't matter", main.describe_lounge_devices([ISB, tv, US], ours="remote-id-1") == line)
+    check("describe: nothing", main.describe_lounge_devices([]) == "none")
+    check("describe: junk is skipped", main.describe_lounge_devices(["x", None, {"type": 3}]) == '3 "?"')
+
+    d = main.Device("owner-1", "Bedroom TV")
+    cap.devices.clear()
+    await session(d, [status(US, TV)], [status(TV, US), status(US, TV), status(US, ISB), status(US, ISB),
+                                        status(ISB, US, TV)])
+    check("device list: logged at connect, then only when it differs", len(cap.devices) == 3, cap.devices)
+    check("device list: the TV's full id", "id=tv-device-id " in cap.devices[0] + " ", cap.devices[0])
+    check("device list: the TV's name", cap.devices[0].startswith("Bedroom TV: session devices: "), cap.devices[0])
+    us_id = d.api.remote_id
+    d._note_lounge_status({"devices": json.dumps([US, TV, ISB])})  # a later session, same devices: no line
+    check("device list: same devices after a reconnect aren't logged again", len(cap.devices) == 3, cap.devices)
+    d._note_lounge_status({"devices": json.dumps([dict(TV, id="new-screen"), dict(US, id=us_id), ISB])})
+    check("device list: a new TV id is logged", len(cap.devices) == 4 and "id=new-screen" in cap.devices[-1],
+          cap.devices)
+    check("device list: our remote is marked", '"Canopy Control" (us)' in cap.devices[-1], cap.devices[-1])
+    isb = str(main.uuid.uuid5(main.ISBTV_REMOTE_ID_NS, "isponsorblocktv:" + d.api.auth.screen_id))
+    d._note_lounge_status({"devices": json.dumps([TV, dict(ISB, id=isb)])})
+    check("device list: iSponsorBlockTV's remote is marked", '"iSponsorBlockTV" (isbtv)' in cap.devices[-1],
+          cap.devices[-1])
+    d2 = main.Device("owner-1", "Other TV")
+    d2._note_lounge_status({"devices": json.dumps([TV, dict(ISB, id=isb)])})
+    check("device list: deduped per TV", len(cap.devices) == 6 and cap.devices[-1].startswith("Other TV:"),
+          cap.devices)
 
 
 asyncio.run(run())

@@ -32,6 +32,13 @@ class LoungeApi(YtLoungeApi):
         self.remote_key = remote_key  # who this session is for (a Canopy person id)
         self.last_event_at = time.monotonic()
         self._command_lock = asyncio.Lock()
+        self.token_refreshed_at: float | None = None  # wall-clock time of our last refresh_auth()
+
+    async def refresh_auth(self) -> bool:
+        ok = await super().refresh_auth()
+        if ok:
+            self.token_refreshed_at = time.time()
+        return ok
 
     @property
     def remote_id(self) -> str:
